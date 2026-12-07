@@ -164,6 +164,9 @@ async def list_a2a_agent_plugin_bindings(
 ) -> A2AAgentPluginBindingListResponse:
     """List all A2A agent plugin bindings across all teams.
 
+    Callers with tools.read can read the full config of visible team bindings.
+    Reading requires no tools.manage_plugins permission.
+
     Args:
         binding_reference_id: Optional filter — return only bindings with this reference ID.
         limit: Maximum number of results to return.
@@ -202,6 +205,9 @@ async def list_a2a_agent_plugin_bindings_for_team(
     db: Session = Depends(get_db),
 ) -> A2AAgentPluginBindingListResponse:
     """List all A2A agent plugin bindings for a specific team.
+
+    Callers with tools.read can read the full config of visible team bindings.
+    Reading requires no tools.manage_plugins permission.
 
     Args:
         team_id: Team identifier to filter by.
