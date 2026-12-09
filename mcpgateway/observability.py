@@ -1287,6 +1287,11 @@ def _scope_headers_to_carrier(scope_headers: list[tuple[bytes, bytes]]) -> Dict[
     return carrier
 
 
+# Liveness/readiness probe paths. Kubernetes polls them every few seconds, so a
+# trace per call would flood the tracing backend without adding information.
+_PROBE_PATHS = frozenset({"/health", "/healthz", "/ready"})
+
+
 def _should_trace_request_path(path: str) -> bool:
     """Return whether Phase 1 OTEL request tracing should instrument the path.
 
@@ -1320,7 +1325,8 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
         scope: ASGI connection scope.
 
     Returns:
-        bool: ``True`` for HTTP requests to a traced path while gateway OTEL tracing is active.
+        bool: ``True`` for HTTP requests to a traced path, or to a liveness/readiness probe
+        path (which nothing traces), while gateway OTEL tracing is active.
 
     Examples:
         >>> from unittest.mock import patch
@@ -1331,6 +1337,9 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
         ...     gateway_owns_request_span({"type": "http", "path": "/tools/abc"})
         False
         >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
+        ...     gateway_owns_request_span({"type": "http", "path": "/ready"})
+        True
+        >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=True):
         ...     gateway_owns_request_span({"type": "websocket", "path": "/rpc"})
         False
         >>> with patch("mcpgateway.observability.otel_tracing_enabled", return_value=False):
@@ -1340,7 +1349,11 @@ def gateway_owns_request_span(scope: MutableMapping[str, Any]) -> bool:
 
     if scope.get("type") != "http" or not otel_tracing_enabled():
         return False
-    return _should_trace_request_path(str(scope.get("path", "") or ""))
+    path = str(scope.get("path", "") or "")
+    if path in _PROBE_PATHS:
+        # Claim probes so FastAPI skips them; the gateway middleware does not trace them either.
+        return True
+    return _should_trace_request_path(path)
 
 
 FASTAPI_TELEMETRY_CONFIG: TelemetryConfig = {"exclude": gateway_owns_request_span}

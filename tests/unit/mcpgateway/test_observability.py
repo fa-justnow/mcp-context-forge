@@ -1404,6 +1404,10 @@ def test_upstream_request_context_is_a_noop_without_otel_baggage(monkeypatch):
         pytest.param({"type": "websocket", "path": "/rpc"}, True, False, id="websocket"),
         pytest.param({"type": "http", "path": "/rpc"}, False, False, id="gateway-tracing-off"),
         pytest.param({"type": "http"}, True, False, id="missing-path"),
+        pytest.param({"type": "http", "path": "/health"}, True, True, id="health-probe-untraced"),
+        pytest.param({"type": "http", "path": "/healthz"}, True, True, id="healthz-probe-untraced"),
+        pytest.param({"type": "http", "path": "/ready"}, True, True, id="ready-probe-untraced"),
+        pytest.param({"type": "http", "path": "/health"}, False, False, id="probe-gateway-tracing-off"),
     ],
 )
 def test_gateway_owns_request_span(monkeypatch, scope, tracing_enabled, expected):
@@ -1416,7 +1420,7 @@ def test_gateway_owns_request_span(monkeypatch, scope, tracing_enabled, expected
 _GATEWAY_SCOPE = "gateway-under-test"
 
 
-def _record_server_spans(monkeypatch, telemetry, method, path):
+def _record_server_spans(monkeypatch, telemetry, method, path, include_all_spans=False):
     """Send 1 request through a bare FastAPI app with the gateway middleware and return its server spans and status."""
     otel_trace = pytest.importorskip("opentelemetry.trace")
     trace_sdk = pytest.importorskip("opentelemetry.sdk.trace")
@@ -1463,9 +1467,16 @@ def _record_server_spans(monkeypatch, telemetry, method, path):
     app.router.routes.append(Mount("/mcp", app=Starlette(routes=[Route("/{path:path}", mcp_endpoint, methods=["POST"])])))
     app.add_middleware(OpenTelemetryRequestMiddleware)
 
+    @app.get("/ready")
+    async def ready():
+        return {"ok": True}
+
     response = TestClient(app).request(method, path)
     provider.force_flush()
-    server_spans = [span for span in exporter.get_finished_spans() if span.kind == otel_trace.SpanKind.SERVER]
+    finished_spans = exporter.get_finished_spans()
+    if include_all_spans:
+        return response.status_code, list(finished_spans)
+    server_spans = [span for span in finished_spans if span.kind == otel_trace.SpanKind.SERVER]
     return response.status_code, server_spans
 
 
@@ -1476,7 +1487,8 @@ def _record_server_spans(monkeypatch, telemetry, method, path):
         pytest.param("POST", "/servers/abc123/mcp", 200, [(_GATEWAY_SCOPE, "POST /servers/abc123/mcp", "OK")], id="server-alias"),
         pytest.param("POST", "/mcp/", 200, [(_GATEWAY_SCOPE, "POST /mcp/", "OK")], id="mounted-mcp-app"),
         pytest.param("POST", "/a2a/invoke", 500, [(_GATEWAY_SCOPE, "POST /a2a/invoke", "ERROR")], id="traced-path-server-error"),
-        pytest.param("GET", "/health", 200, [("fastapi", "GET /health", "UNSET")], id="untraced-health"),
+        pytest.param("GET", "/health", 200, [], id="health-probe-not-traced"),
+        pytest.param("GET", "/ready", 200, [], id="ready-probe-not-traced"),
         pytest.param("GET", "/tools/abc", 200, [("fastapi", "GET /tools/{tool_id}", "UNSET")], id="untraced-rest-route"),
     ],
 )
@@ -1486,6 +1498,15 @@ def test_fastapi_telemetry_config_leaves_one_server_span_per_request(monkeypatch
 
     assert status_code == expected_status
     assert [(span.instrumentation_scope.name, span.name, span.status.status_code.name) for span in server_spans] == expected_server_spans
+
+
+@pytest.mark.parametrize("path", ["/health", "/ready"])
+def test_probe_paths_produce_no_spans(monkeypatch, path):
+    """Liveness/readiness probes create no spans at all: no server span and no FastAPI child spans."""
+    status_code, spans = _record_server_spans(monkeypatch, FASTAPI_TELEMETRY_CONFIG, "GET", path, include_all_spans=True)
+
+    assert status_code == 200
+    assert [span.name for span in spans] == []
 
 
 def test_fastapi_default_telemetry_duplicates_the_gateway_server_span(monkeypatch):
